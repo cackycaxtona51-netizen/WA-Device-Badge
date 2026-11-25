@@ -4,6 +4,8 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.database.AbstractCursor;
 import android.database.Cursor;
+import android.database.CursorWrapper;
+import android.database.sqlite.SQLiteProgram;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextPaint;
@@ -16,8 +18,6 @@ import android.view.ViewParent;
 import android.widget.ImageView;
 import android.widget.TextView;
 
-import org.xmlpull.v1.XmlPullParser;
-
 import java.text.SimpleDateFormat;
 import java.util.Collections;
 import java.util.Date;
@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -41,7 +42,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String ICON_COMPANION = "\uD83D\uDD17"; // 🔗
 
     private static final Pattern TIME_PATTERN =
-            Pattern.compile("^\\d{1,2}:\\d{2}(:\\d{2})?([\\s\\u00A0\\u202F]?[APap][Mm])?$");
+            Pattern.compile("(\\d{1,2}:\\d{2}(?::\\d{2})?(?:[\\s\\u00A0\\u202F]?[APap][Mm])?)$");
 
     private static final ThreadLocal<Boolean> IN_SPAN_UPDATE = new ThreadLocal<Boolean>() {
         @Override
@@ -70,7 +71,8 @@ public class MainHook implements IXposedHookLoadPackage {
             Collections.synchronizedMap(new WeakHashMap<>());
 
     private static volatile Context appContext;
-    private static volatile String lastXmlStanzaId = "";
+    private static volatile boolean loggedFirstCapture = false;
+    private static volatile boolean loggedFirstTimeMatch = false;
     private static volatile boolean loggedFirstBadge = false;
 
     @Override
@@ -81,48 +83,126 @@ public class MainHook implements IXposedHookLoadPackage {
 
         XposedBridge.log("WADeviceBadge: Active in " + lpparam.packageName);
 
-        hookDecryptedCursorRows();
-        hookLiveStanzaMetadata();
+        hookAllCursorImplementations();
+        hookSqliteStatementBinds();
         hookTimestampBadgeRenderer();
     }
 
-    private void hookDecryptedCursorRows() {
+    private void hookAllCursorImplementations() {
+        XC_MethodHook cursorMoveHook = new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (Boolean.TRUE.equals(IN_CURSOR_READ.get())) return;
+                if (!Boolean.TRUE.equals(param.getResult())) return;
+                if (!(param.thisObject instanceof Cursor)) return;
+
+                IN_CURSOR_READ.set(Boolean.TRUE);
+                try {
+                    Cursor c = (Cursor) param.thisObject;
+                    int colKeyId = c.getColumnIndex("key_id");
+                    if (colKeyId >= 0) {
+                        readMessageRow(c, colKeyId);
+                        return;
+                    }
+
+                    int colDevice = c.getColumnIndex("device");
+                    int colServer = c.getColumnIndex("server");
+                    if (colDevice >= 0 && colServer >= 0) {
+                        readJidRow(c, colDevice);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    IN_CURSOR_READ.set(Boolean.FALSE);
+                }
+            }
+        };
+
+        try {
+            XposedHelpers.findAndHookMethod(AbstractCursor.class, "moveToPosition", int.class, cursorMoveHook);
+        } catch (Throwable t) {
+            XposedBridge.log("WADeviceBadge: AbstractCursor hook error: " + t);
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(CursorWrapper.class, "moveToPosition", int.class, cursorMoveHook);
+        } catch (Throwable t) {
+            XposedBridge.log("WADeviceBadge: CursorWrapper hook error: " + t);
+        }
+    }
+
+    private void hookSqliteStatementBinds() {
         try {
             XposedHelpers.findAndHookMethod(
-                    AbstractCursor.class,
-                    "moveToPosition",
+                    SQLiteProgram.class,
+                    "bindString",
                     int.class,
+                    String.class,
                     new XC_MethodHook() {
                         @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            if (Boolean.TRUE.equals(IN_CURSOR_READ.get())) return;
-                            if (!Boolean.TRUE.equals(param.getResult())) return;
-                            if (!(param.thisObject instanceof Cursor)) return;
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            if (param.args == null || param.args.length < 2 || param.args[1] == null) return;
+                            String val = (String) param.args[1];
 
-                            IN_CURSOR_READ.set(Boolean.TRUE);
-                            try {
-                                Cursor c = (Cursor) param.thisObject;
-                                int colKeyId = c.getColumnIndex("key_id");
-                                if (colKeyId >= 0) {
-                                    readMessageRow(c, colKeyId);
-                                    return;
+                            // Detect JIDs with explicit device index (e.g., 2547...@s.whatsapp.net or 12345:2@lid)
+                            if ((val.endsWith("@s.whatsapp.net") || val.endsWith("@lid")) && val.indexOf(':') > 0) {
+                                int dev = parseDeviceIndexFromJid(val);
+                                if (dev > 0) {
+                                    STANZA_DEVICE_CACHE.put("LAST_SEEN_DEV", dev);
                                 }
+                                return;
+                            }
 
-                                int colDevice = c.getColumnIndex("device");
-                                int colServer = c.getColumnIndex("server");
-                                if (colDevice >= 0 && colServer >= 0) {
-                                    readJidRow(c, colDevice);
+                            // Detect WhatsApp message key_id hex strings (20, 22, or 32 uppercase hex chars)
+                            if (looksLikeMessageKeyId(val)) {
+                                int devIdx = 0;
+                                Integer recentDev = STANZA_DEVICE_CACHE.get("LAST_SEEN_DEV");
+                                if (recentDev != null && recentDev > 0) {
+                                    devIdx = recentDev;
+                                    STANZA_DEVICE_CACHE.remove("LAST_SEEN_DEV");
                                 }
-                            } catch (Throwable ignored) {
-                            } finally {
-                                IN_CURSOR_READ.set(Boolean.FALSE);
+                                String icon = classifyPlatformIcon(val, devIdx);
+                                if (icon != null) {
+                                    registerLookup(System.currentTimeMillis(), null, icon);
+                                    refreshPendingViews();
+                                }
                             }
                         }
                     }
             );
-        } catch (Throwable t) {
-            XposedBridge.log("WADeviceBadge: AbstractCursor hook error: " + t);
-        }
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod(
+                    ContentValues.class,
+                    "put",
+                    String.class,
+                    String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            ContentValues cv = (ContentValues) param.thisObject;
+                            if (!cv.containsKey("key_id")) return;
+                            Integer fromMe = cv.getAsInteger("key_from_me");
+                            if (fromMe != null && fromMe == 1) return;
+
+                            String keyId = cv.getAsString("key_id");
+                            if (keyId == null || keyId.isEmpty()) return;
+
+                            int devIdx = 0;
+                            Integer cached = STANZA_DEVICE_CACHE.get(keyId);
+                            if (cached != null) devIdx = cached;
+
+                            String icon = classifyPlatformIcon(keyId, devIdx);
+                            Long ts = cv.getAsLong("timestamp");
+                            if (icon != null && ts != null && ts > 0L) {
+                                String txt = cv.getAsString("text_data");
+                                registerLookup(ts, txt, icon);
+                                refreshPendingViews();
+                            }
+                        }
+                    }
+            );
+        } catch (Throwable ignored) {}
     }
 
     private static void readJidRow(Cursor c, int colDevice) {
@@ -145,8 +225,8 @@ public class MainHook implements IXposedHookLoadPackage {
         String keyId = c.getString(colKeyId);
         if (keyId == null || keyId.isEmpty()) return;
 
-        int colFromMe = c.getColumnIndex("key_from_me");
-        if (colFromMe < 0) colFromMe = c.getColumnIndex("from_me");
+        int colFromMe = c.getColumnIndex("from_me");
+        if (colFromMe < 0) colFromMe = c.getColumnIndex("key_from_me");
         if (colFromMe >= 0 && !c.isNull(colFromMe) && c.getInt(colFromMe) == 1) {
             return;
         }
@@ -185,71 +265,19 @@ public class MainHook implements IXposedHookLoadPackage {
         int colTs = c.getColumnIndex("timestamp");
         long ts = (colTs >= 0 && !c.isNull(colTs)) ? c.getLong(colTs) : 0L;
         if (ts <= 0L) return;
+        if (ts < 100000000000L) ts *= 1000L;
 
         int colText = c.getColumnIndex("text_data");
         if (colText < 0) colText = c.getColumnIndex("data");
         String text = (colText >= 0 && !c.isNull(colText)) ? c.getString(colText) : null;
 
+        if (!loggedFirstCapture) {
+            loggedFirstCapture = true;
+            XposedBridge.log("WADeviceBadge: Captured DB row key_id=" + keyId + " dev=" + devIdx + " -> " + icon);
+        }
+
         registerLookup(ts, text, icon);
         refreshPendingViews();
-    }
-
-    private void hookLiveStanzaMetadata() {
-        try {
-            XposedBridge.hookAllMethods(XmlPullParser.class, "getAttributeValue", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.args == null || param.args.length < 2) return;
-                    String attrName = String.valueOf(param.args[1]);
-                    Object res = param.getResult();
-                    if (!(res instanceof String)) return;
-                    String val = (String) res;
-
-                    if ("id".equals(attrName) && val.length() >= 16 && val.length() <= 36) {
-                        lastXmlStanzaId = val;
-                    } else if (("from".equals(attrName) || "participant".equals(attrName))
-                            && (val.endsWith("@s.whatsapp.net") || val.endsWith("@lid"))) {
-                        int devIdx = parseDeviceIndexFromJid(val);
-                        if (!lastXmlStanzaId.isEmpty()) {
-                            STANZA_DEVICE_CACHE.put(lastXmlStanzaId, devIdx);
-                        }
-                    }
-                }
-            });
-        } catch (Throwable ignored) {}
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                    ContentValues.class,
-                    "put",
-                    String.class,
-                    String.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            ContentValues cv = (ContentValues) param.thisObject;
-                            if (!cv.containsKey("key_id")) return;
-                            Integer fromMe = cv.getAsInteger("key_from_me");
-                            if (fromMe != null && fromMe == 1) return;
-
-                            String keyId = cv.getAsString("key_id");
-                            if (keyId == null || keyId.isEmpty()) return;
-
-                            int devIdx = 0;
-                            Integer cached = STANZA_DEVICE_CACHE.get(keyId);
-                            if (cached != null) devIdx = cached;
-
-                            String icon = classifyPlatformIcon(keyId, devIdx);
-                            Long ts = cv.getAsLong("timestamp");
-                            if (icon != null && ts != null && ts > 0L) {
-                                String txt = cv.getAsString("text_data");
-                                registerLookup(ts, txt, icon);
-                                refreshPendingViews();
-                            }
-                        }
-                    }
-            );
-        } catch (Throwable ignored) {}
     }
 
     private void hookTimestampBadgeRenderer() {
@@ -268,32 +296,41 @@ public class MainHook implements IXposedHookLoadPackage {
                             CharSequence rawCs = (CharSequence) param.args[0];
                             if (isAlreadyBadged(rawCs)) return;
 
-                            String raw = rawCs.toString().trim();
-                            if (!TIME_PATTERN.matcher(raw).matches()) return;
+                            String fullStr = rawCs.toString().trim();
+                            if (fullStr.length() > 24) return;
+
+                            Matcher m = TIME_PATTERN.matcher(fullStr);
+                            if (!m.find()) return;
+                            String rawTime = m.group(1);
 
                             TextView tv = (TextView) param.thisObject;
                             if (appContext == null && tv.getContext() != null) {
                                 appContext = tv.getContext().getApplicationContext();
                             }
 
+                            if (!loggedFirstTimeMatch) {
+                                loggedFirstTimeMatch = true;
+                                XposedBridge.log("WADeviceBadge: Matched timestamp TextView '" + fullStr + "'");
+                            }
+
                             if (isOutgoingStatusContainer(tv)) return;
 
                             String bubbleText = findNearbyBubbleText(tv);
-                            String icon = resolvePlatformIcon(raw, bubbleText);
+                            String icon = resolvePlatformIcon(rawTime, bubbleText);
                             if (icon == null) {
-                                PENDING_VIEWS.put(tv, raw);
+                                PENDING_VIEWS.put(tv, fullStr);
                                 return;
                             }
 
                             PENDING_VIEWS.remove(tv);
-                            SpannableStringBuilder ssb = buildIconTimestamp(icon, raw);
+                            SpannableStringBuilder ssb = buildIconTimestamp(icon, fullStr);
 
                             IN_SPAN_UPDATE.set(Boolean.TRUE);
                             try {
                                 param.args[0] = ssb;
                                 if (!loggedFirstBadge) {
                                     loggedFirstBadge = true;
-                                    XposedBridge.log("WADeviceBadge: Rendered first icon [" + icon + "] on " + raw);
+                                    XposedBridge.log("WADeviceBadge: Rendered icon [" + icon + "] on '" + fullStr + "'");
                                 }
                             } finally {
                                 IN_SPAN_UPDATE.set(Boolean.FALSE);
@@ -313,8 +350,8 @@ public class MainHook implements IXposedHookLoadPackage {
             return true;
         }
         String s = cs.toString();
-        return s.startsWith(ICON_ANDROID) || s.startsWith(ICON_IOS)
-                || s.startsWith(ICON_WEB) || s.startsWith(ICON_COMPANION);
+        return s.contains(ICON_ANDROID) || s.contains(ICON_IOS)
+                || s.contains(ICON_WEB) || s.contains(ICON_COMPANION);
     }
 
     private static void refreshPendingViews() {
@@ -326,8 +363,8 @@ public class MainHook implements IXposedHookLoadPackage {
 
         for (final TextView tv : snapshot) {
             if (tv == null) continue;
-            final String rawTime = PENDING_VIEWS.get(tv);
-            if (rawTime == null) continue;
+            final String fullTimeText = PENDING_VIEWS.get(tv);
+            if (fullTimeText == null) continue;
 
             tv.post(() -> {
                 if (isAlreadyBadged(tv.getText())) {
@@ -338,13 +375,15 @@ public class MainHook implements IXposedHookLoadPackage {
                     PENDING_VIEWS.remove(tv);
                     return;
                 }
+                Matcher m = TIME_PATTERN.matcher(fullTimeText);
+                String rawTime = m.find() ? m.group(1) : fullTimeText;
                 String bubbleText = findNearbyBubbleText(tv);
                 String icon = resolvePlatformIcon(rawTime, bubbleText);
                 if (icon != null) {
                     PENDING_VIEWS.remove(tv);
                     IN_SPAN_UPDATE.set(Boolean.TRUE);
                     try {
-                        tv.setText(buildIconTimestamp(icon, rawTime));
+                        tv.setText(buildIconTimestamp(icon, fullTimeText));
                     } finally {
                         IN_SPAN_UPDATE.set(Boolean.FALSE);
                     }
@@ -367,8 +406,11 @@ public class MainHook implements IXposedHookLoadPackage {
         ViewParent parent = tv.getParent();
         if (!(parent instanceof ViewGroup)) return false;
         ViewGroup vg = (ViewGroup) parent;
-        if (vg.getChildCount() > 6) return false;
-        for (int i = 0; i < vg.getChildCount(); i++) {
+        int count = vg.getChildCount();
+        if (count > 7) return false;
+
+        int tvIndex = vg.indexOfChild(tv);
+        for (int i = 0; i < count; i++) {
             View child = vg.getChildAt(i);
             if (child instanceof ImageView && child.getVisibility() == View.VISIBLE) {
                 CharSequence desc = child.getContentDescription();
@@ -379,6 +421,10 @@ public class MainHook implements IXposedHookLoadPackage {
                             || low.contains("waiting") || low.contains("clock")) {
                         return true;
                     }
+                }
+                // Outgoing status checkmark sits to the right (after) the timestamp TextView
+                if (tvIndex >= 0 && i > tvIndex) {
+                    return true;
                 }
             }
         }
@@ -460,6 +506,17 @@ public class MainHook implements IXposedHookLoadPackage {
         String trimmed = text.trim().replaceAll("\\s+", " ");
         if (trimmed.isEmpty()) return "";
         return trimmed.length() > 32 ? trimmed.substring(0, 32) : trimmed;
+    }
+
+    private static boolean looksLikeMessageKeyId(String s) {
+        int len = s.length();
+        if (len != 20 && len != 22 && len != 32) return false;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+            if (!isHex) return false;
+        }
+        return true;
     }
 
     private static int parseDeviceIndexFromJid(String jid) {
