@@ -18,7 +18,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.widget.ImageView;
-import android.widget.ListView;
 import android.widget.TextView;
 
 import java.text.SimpleDateFormat;
@@ -44,10 +43,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String ICON_WEB = "\uD83C\uDF10";       // 🌐
     private static final String ICON_COMPANION = "\uD83D\uDD17"; // 🔗
 
-    // Matches pure timestamps (including optional surrounding non-alphanumeric decorations)
-    private static final Pattern TIME_PATTERN = Pattern.compile(
-            "^[^A-Za-z0-9]{0,10}(\\d{1,2}:\\d{2}(?::\\d{2})?(?:[\\s\\u00A0\\u202F]?[APap][Mm])?)[^A-Za-z0-9]{0,10}$"
-    );
+    private static final Pattern TIME_PATTERN =
+            Pattern.compile("(\\d{1,2}:\\d{2}(?::\\d{2})?(?:[\\s\\u00A0\\u202F]?[APap][Mm])?)$");
 
     private static final ThreadLocal<Boolean> IN_SPAN_UPDATE = new ThreadLocal<Boolean>() {
         @Override
@@ -63,14 +60,21 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     };
 
+    // jid_row_id -> deviceIndex (0 = primary phone, 1..4 = linked companion)
     private static final ConcurrentHashMap<Long, Integer> JID_DEVICE_MAP = new ConcurrentHashMap<>();
+    // key_id -> deviceIndex
     private static final LruCache<String, Integer> STANZA_DEVICE_CACHE = new LruCache<>(4000);
+    // "normalizedTime|textPrefix" -> Unicode icon
     private static final ConcurrentHashMap<String, String> EXACT_LOOKUP = new ConcurrentHashMap<>();
+    // "normalizedTime" -> Unicode icon (fallback for media/sticker/voice bubbles without text)
     private static final ConcurrentHashMap<String, String> TIME_FALLBACK_LOOKUP = new ConcurrentHashMap<>();
+    // Timestamp TextViews waiting for async Cursor rows to finish binding
     private static final Map<TextView, String> PENDING_VIEWS =
             Collections.synchronizedMap(new WeakHashMap<>());
 
     private static volatile Context appContext;
+    private static volatile boolean loggedFirstCapture = false;
+    private static volatile boolean loggedFirstTimeMatch = false;
     private static volatile boolean loggedFirstBadge = false;
 
     @Override
@@ -117,11 +121,15 @@ public class MainHook implements IXposedHookLoadPackage {
 
         try {
             XposedHelpers.findAndHookMethod(AbstractCursor.class, "moveToPosition", int.class, cursorMoveHook);
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            XposedBridge.log("WADeviceBadge: AbstractCursor hook error: " + t);
+        }
 
         try {
             XposedHelpers.findAndHookMethod(CursorWrapper.class, "moveToPosition", int.class, cursorMoveHook);
-        } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            XposedBridge.log("WADeviceBadge: CursorWrapper hook error: " + t);
+        }
     }
 
     private void hookSqliteStatementBinds() {
@@ -263,6 +271,11 @@ public class MainHook implements IXposedHookLoadPackage {
         if (colText < 0) colText = c.getColumnIndex("data");
         String text = (colText >= 0 && !c.isNull(colText)) ? c.getString(colText) : null;
 
+        if (!loggedFirstCapture) {
+            loggedFirstCapture = true;
+            XposedBridge.log("WADeviceBadge: Captured DB row key_id=" + keyId + " dev=" + devIdx + " -> " + icon);
+        }
+
         registerLookup(ts, text, icon);
         refreshPendingViews();
     }
@@ -284,10 +297,10 @@ public class MainHook implements IXposedHookLoadPackage {
                             if (isAlreadyBadged(rawCs)) return;
 
                             String fullStr = rawCs.toString().trim();
-                            if (fullStr.length() > 26) return;
+                            if (fullStr.length() > 24) return;
 
                             Matcher m = TIME_PATTERN.matcher(fullStr);
-                            if (!m.matches()) return;
+                            if (!m.find()) return;
                             String rawTime = m.group(1);
 
                             TextView tv = (TextView) param.thisObject;
@@ -295,8 +308,13 @@ public class MainHook implements IXposedHookLoadPackage {
                                 appContext = tv.getContext().getApplicationContext();
                             }
 
-                            // Strictly restrict to incoming message bubbles inside Conversation screens (DMs & GCs)
-                            if (!isIncomingChatBubbleTimestamp(tv)) return;
+                            if (isHomeOrNonChatTimestamp(tv)) return;
+                            if (isOutgoingStatusContainer(tv)) return;
+
+                            if (!loggedFirstTimeMatch) {
+                                loggedFirstTimeMatch = true;
+                                XposedBridge.log("WADeviceBadge: Matched chat bubble timestamp '" + fullStr + "'");
+                            }
 
                             String bubbleText = findNearbyBubbleText(tv);
                             String icon = resolvePlatformIcon(rawTime, bubbleText);
@@ -313,7 +331,7 @@ public class MainHook implements IXposedHookLoadPackage {
                                 param.args[0] = ssb;
                                 if (!loggedFirstBadge) {
                                     loggedFirstBadge = true;
-                                    XposedBridge.log("WADeviceBadge: Rendered chat bubble icon [" + icon + "] on '" + fullStr + "'");
+                                    XposedBridge.log("WADeviceBadge: Rendered icon [" + icon + "] on '" + fullStr + "'");
                                 }
                             } finally {
                                 IN_SPAN_UPDATE.set(Boolean.FALSE);
@@ -327,124 +345,76 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     /**
-     * Returns true ONLY when the TextView is an incoming message bubble timestamp
-     * inside a Conversation Activity (private chat or group chat), excluding HomeActivity
-     * (Chats list, Groups list, Updates/Status, Channels, Calls) and outgoing bubbles.
+     * Skips timestamps on the Home screen tabs (Chats list, Groups list, Updates/Statuses,
+     * Channels, Calls) so icons only render inside private and group chat message bubbles.
      */
-    private static boolean isIncomingChatBubbleTimestamp(TextView tv) {
-        if (tv == null) return false;
+    private static boolean isHomeOrNonChatTimestamp(TextView tv) {
+        if (tv == null) return true;
 
-        // 1. Check Activity class name
-        Activity act = getActivityFromView(tv);
-        if (act != null) {
-            String actName = act.getClass().getName().toLowerCase(Locale.US);
-            if (actName.contains("homeactivity")
-                    || actName.endsWith(".main")
-                    || actName.contains("status")
-                    || actName.contains("channel")
-                    || actName.contains("newsletter")
-                    || actName.contains("call")) {
-                return false;
-            }
-            if (!actName.contains("conversation")) {
-                return false;
-            }
-        }
-
-        // 2. Walk up the view tree: must sit inside the message list (ListView or RecyclerView)
-        //    and must NOT belong to an outgoing message row.
-        boolean insideMessageList = false;
-        View rowCandidate = null;
-        ViewParent p = tv.getParent();
-        int depth = 0;
-
-        while (p instanceof View && depth < 14) {
-            View v = (View) p;
-            String clsName = v.getClass().getName();
-            if (v instanceof ListView || clsName.contains("RecyclerView")) {
-                insideMessageList = true;
-                break;
-            }
-            rowCandidate = v;
-            p = v.getParent();
-            depth++;
-        }
-
-        if (!insideMessageList) return false;
-
-        // 3. Reject outgoing message bubbles
-        if (isOutgoingTimestampOrRow(tv, rowCandidate)) {
-            return false;
-        }
-
-        return true;
-    }
-
-    private static Activity getActivityFromView(View v) {
-        Context ctx = v.getContext();
-        int guard = 0;
-        while (ctx instanceof ContextWrapper && guard < 10) {
-            if (ctx instanceof Activity) {
-                return (Activity) ctx;
-            }
-            ctx = ((ContextWrapper) ctx).getBaseContext();
-            guard++;
-        }
-        return null;
-    }
-
-    private static boolean isOutgoingTimestampOrRow(TextView tv, View rowRoot) {
-        // Check immediate timestamp container first
-        ViewParent parent = tv.getParent();
-        if (parent instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) parent;
-            int tvIndex = vg.indexOfChild(tv);
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                View child = vg.getChildAt(i);
-                if (child instanceof ImageView && child.getVisibility() == View.VISIBLE) {
-                    if (isStatusIndicatorImageView((ImageView) child)) return true;
-                    if (tvIndex >= 0 && i > tvIndex) return true;
-                }
-            }
-        }
-
-        // Check row root for outgoing status ImageView (@id/status)
-        if (rowRoot instanceof ViewGroup) {
-            return containsOutgoingStatusView((ViewGroup) rowRoot, 0);
-        }
-        return false;
-    }
-
-    private static boolean containsOutgoingStatusView(ViewGroup vg, int depth) {
-        if (vg == null || depth > 6) return false;
-        for (int i = 0; i < vg.getChildCount(); i++) {
-            View child = vg.getChildAt(i);
-            if (child instanceof ImageView && child.getVisibility() == View.VISIBLE) {
-                if (isStatusIndicatorImageView((ImageView) child)) return true;
-            } else if (child instanceof ViewGroup) {
-                if (containsOutgoingStatusView((ViewGroup) child, depth + 1)) return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isStatusIndicatorImageView(ImageView iv) {
+        // 1. Check the TextView's own XML resource name
         try {
-            int id = iv.getId();
-            if (id != View.NO_ID && iv.getResources() != null) {
-                String entry = iv.getResources().getResourceEntryName(id).toLowerCase(Locale.US);
-                if ("status".equals(entry) || entry.contains("msg_status")) {
+            int id = tv.getId();
+            if (id != View.NO_ID && tv.getResources() != null) {
+                String entry = tv.getResources().getResourceEntryName(id).toLowerCase(Locale.US);
+                if (entry.contains("conversations_row")
+                        || entry.contains("status_date")
+                        || entry.contains("subtitle")
+                        || entry.contains("sub_title")) {
                     return true;
                 }
             }
         } catch (Throwable ignored) {}
 
-        CharSequence desc = iv.getContentDescription();
-        if (desc != null) {
-            String low = desc.toString().toLowerCase(Locale.US);
-            return low.contains("sent") || low.contains("delivered")
-                    || low.contains("read") || low.contains("pending")
-                    || low.contains("waiting") || low.contains("clock");
+        // 2. Check Activity class name (HomeActivity hosts Chats, Groups, Updates, Calls)
+        Context ctx = tv.getContext();
+        int guard = 0;
+        while (ctx instanceof ContextWrapper && guard < 10) {
+            if (ctx instanceof Activity) {
+                String actName = ctx.getClass().getName().toLowerCase(Locale.US);
+                if (actName.contains("homeactivity")
+                        || actName.endsWith(".main")
+                        || actName.contains("statusplayback")
+                        || actName.contains("archivedconversations")
+                        || actName.contains("starredmessages")) {
+                    return true;
+                }
+                break;
+            }
+            ctx = ((ContextWrapper) ctx).getBaseContext();
+            guard++;
+        }
+
+        // 3. Check immediate row parents for Home-list avatar/unread-counter views
+        ViewParent p = tv.getParent();
+        for (int depth = 0; depth < 3 && p instanceof ViewGroup; depth++) {
+            ViewGroup vg = (ViewGroup) p;
+            if (containsHomeListRowView(vg, 0)) {
+                return true;
+            }
+            p = vg.getParent();
+        }
+
+        return false;
+    }
+
+    private static boolean containsHomeListRowView(ViewGroup vg, int depth) {
+        if (vg == null || depth > 2) return false;
+        for (int i = 0; i < vg.getChildCount(); i++) {
+            View child = vg.getChildAt(i);
+            try {
+                int id = child.getId();
+                if (id != View.NO_ID && child.getResources() != null) {
+                    String entry = child.getResources().getResourceEntryName(id).toLowerCase(Locale.US);
+                    if ("contact_photo".equals(entry)
+                            || "conversations_row_message_count".equals(entry)
+                            || "conversations_row_date".equals(entry)) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (child instanceof ViewGroup && containsHomeListRowView((ViewGroup) child, depth + 1)) {
+                return true;
+            }
         }
         return false;
     }
@@ -473,12 +443,14 @@ public class MainHook implements IXposedHookLoadPackage {
             if (fullTimeText == null) continue;
 
             tv.post(() -> {
-                if (isAlreadyBadged(tv.getText()) || !isIncomingChatBubbleTimestamp(tv)) {
+                if (isAlreadyBadged(tv.getText())
+                        || isHomeOrNonChatTimestamp(tv)
+                        || isOutgoingStatusContainer(tv)) {
                     PENDING_VIEWS.remove(tv);
                     return;
                 }
                 Matcher m = TIME_PATTERN.matcher(fullTimeText);
-                String rawTime = m.matches() ? m.group(1) : fullTimeText;
+                String rawTime = m.find() ? m.group(1) : fullTimeText;
                 String bubbleText = findNearbyBubbleText(tv);
                 String icon = resolvePlatformIcon(rawTime, bubbleText);
                 if (icon != null) {
@@ -496,16 +468,40 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static SpannableStringBuilder buildIconTimestamp(String icon, String rawTime) {
         SpannableStringBuilder ssb = new SpannableStringBuilder();
-        // Prepend LRM (\u200E) so RTL decorations around the clock never push the icon to the right
-        ssb.append("\u200E");
-        int start = ssb.length();
         ssb.append(icon);
-        int end = ssb.length();
-        ssb.setSpan(new RelativeSizeSpan(0.88f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        ssb.setSpan(new BadgeMarkerSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ssb.setSpan(new RelativeSizeSpan(0.88f), 0, icon.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        ssb.setSpan(new BadgeMarkerSpan(), 0, icon.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         ssb.append(" ");
         ssb.append(rawTime);
         return ssb;
+    }
+
+    private static boolean isOutgoingStatusContainer(TextView tv) {
+        ViewParent parent = tv.getParent();
+        if (!(parent instanceof ViewGroup)) return false;
+        ViewGroup vg = (ViewGroup) parent;
+        int count = vg.getChildCount();
+        if (count > 7) return false;
+
+        int tvIndex = vg.indexOfChild(tv);
+        for (int i = 0; i < count; i++) {
+            View child = vg.getChildAt(i);
+            if (child instanceof ImageView && child.getVisibility() == View.VISIBLE) {
+                CharSequence desc = child.getContentDescription();
+                if (desc != null) {
+                    String low = desc.toString().toLowerCase(Locale.US);
+                    if (low.contains("sent") || low.contains("delivered")
+                            || low.contains("read") || low.contains("pending")
+                            || low.contains("waiting") || low.contains("clock")) {
+                        return true;
+                    }
+                }
+                if (tvIndex >= 0 && i > tvIndex) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static String findNearbyBubbleText(TextView timeTv) {
