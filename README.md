@@ -1,5 +1,5 @@
 # WA-Device-Badge
-a module that shows type of device the sender uses.
+a WhatsApp module that shows type of device the sender uses.
 # How it works
 note: it does not show the model or brand of the device the sender's is using. 
 
